@@ -174,6 +174,29 @@ function Set-NetworkPower {
     }
 }
 
+# File & Network Sharing, as in the TrackMan Ethernet guide, but on the main connection only.
+# Windows' own password requirement is left on, and no folders are shared.
+function Get-MainNetwork {
+    $wired = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue).Name
+    Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.IPv4Connectivity -eq 'Internet' -and $_.InterfaceAlias -in $wired }
+}
+function Get-SharingRules {
+    # Network Discovery, File and Printer Sharing (these codes work in any language)
+    Get-NetFirewallRule -Group '@FirewallAPI.dll,-32752', '@FirewallAPI.dll,-28502' | Where-Object { "$($_.Profile)" -match 'Private' }
+}
+function Set-Sharing {
+    $main = @(Get-MainNetwork)
+    if (-not $main) { Write-Result 'CHECK' 'File & Network Sharing skipped: no internet connection found.'; return }
+    Invoke-Step "File & Network Sharing on for $($main.InterfaceAlias -join ', ') (set as a private network)" {
+        $main | Where-Object NetworkCategory -eq 'Public' | Set-NetConnectionProfile -NetworkCategory Private
+        Get-SharingRules | Set-NetFirewallRule -Enabled True -Profile Private   # never on public networks
+        if (Get-SharingRules | Where-Object { "$($_.Enabled)" -ne 'True' }) { throw 'Windows did not keep the change' }
+    } {
+        -not ($main | Where-Object NetworkCategory -eq 'Public') -and
+        -not (Get-SharingRules | Where-Object { "$($_.Enabled)" -ne 'True' -or "$($_.Profile)" -match 'Public' })
+    }
+}
+
 # Nvidia's own settings interface (the one Nvidia Control Panel uses). Values:
 #   power management: Normal, and low latency mode: Ultra (three linked values).
 $NvWanted = [ordered]@{ '1057EB71' = 0; '007BA09E' = 1; '0005F543' = 2; '10835000' = 1 }
@@ -319,9 +342,7 @@ function Complete-Setup([string]$Message) {
         '[ ] Double-click "3 - FINISH" in the setup folder (in Downloads)',
         '[ ] Restart once: TPS should open by itself',
         '[ ] Hit shots for longer than the screen-off time without touching the mouse:',
-        '    the screen must NOT go dark',
-        '[ ] Optional, from the TrackMan guide: turn on File & Network Sharing. Not done for you',
-        '    because it lets other devices on the network see this PC'
+        '    the screen must NOT go dark'
     )
     Add-Content -Path $ReportFile -Value $todo
     Copy-Item -LiteralPath $ReportFile -Destination $DoneNote -Force
@@ -417,6 +438,7 @@ if ($Finish) {
         Add-Content -Path $ReportFile -Value '', "FINISH STEP, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
     }
     Set-NetworkPower
+    Set-Sharing
     Set-NvidiaPanel
     Set-TpsGraphics
     if (-not (@(Get-TpsPrograms) -match '_trackman')) { Write-Result 'CHECK' 'No Virtual Golf programs found yet. Open a course in TPS once, then run this again.' }
@@ -546,6 +568,7 @@ Invoke-Step 'Windows power mode: Best Performance' { Invoke-Native 'powercfg.exe
 # ---------------------------------------------------------------- TrackMan guide: network and Nvidia
 
 Set-NetworkPower
+Set-Sharing
 Set-NvidiaPanel
 
 # ---------------------------------------------------------------- Windows settings

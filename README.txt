@@ -29,6 +29,9 @@ Never run the real setup on your own computer or on a bay that is in use.
    ncpa.cpl, right-click the iO's port, Properties, tick Internet Protocol
    Version 6, OK.
 
+This turns on File & Network Sharing for the main connection, as TrackMan's
+guide asks. Keep bay PCs off any Wi-Fi or network that customers use.
+
 Safe to run again: it skips programs already installed and settings already
 correct. It does not update a TPS that is already installed.
 
