@@ -1,5 +1,5 @@
 # Downloads the newest bay PC setup files and shows the preview. Changes no settings.
-# Usage: irm https://raw.githubusercontent.com/Managedgamer/bay-pc-setup/main/get.ps1 | iex
+# Usage: iex (irm https://raw.githubusercontent.com/Managedgamer/bay-pc-setup/main/get.ps1)
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'   # much faster downloads on Windows PowerShell

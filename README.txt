@@ -12,7 +12,7 @@ Never run the real setup on your own computer or on a bay that is in use.
      - the Nvidia STUDIO driver, from nvidia.com
 3. Right-click Start, choose Terminal, paste this line and press Enter:
 
-     irm https://raw.githubusercontent.com/Managedgamer/bay-pc-setup/main/get.ps1 | iex
+     iex (irm https://raw.githubusercontent.com/Managedgamer/bay-pc-setup/main/get.ps1)
 
    It downloads these files and shows a preview. No settings change.
 4. Read the preview, then double-click "2 - RUN SETUP" in the folder that
