@@ -1,0 +1,413 @@
+<#
+  Golf bay PC setup. Run on a freshly reset PC, signed in to the bay's own
+  administrator account. Accounts and PINs are set up by hand before this.
+
+  Preview (default):  shows what would change. Changes nothing.
+  Real run:           -Apply
+
+  Runs on the Windows PowerShell 5.1 that ships with Windows. Keep this file ASCII only.
+  No passwords or PINs belong in this file.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Apply,
+    [string]$BayName,
+    [int]$ScreenOffMinutes = 20,
+    # Windows will not restart itself for updates between these hours (max 18 hour window).
+    [ValidateRange(0, 23)][int]$OpenHour = 8,
+    [ValidateRange(0, 23)][int]$CloseHour = 2,
+    # Skip the check that stops this running on a PC already in use.
+    [switch]$AllowOldPC,
+    # Used only by the scheduled task that finishes Windows updates after a restart.
+    [switch]$UpdatePhase
+)
+
+$ErrorActionPreference = 'Stop'
+$Root         = Join-Path $env:ProgramFiles 'Bay-PC-Setup'   # admin-only folder: a SYSTEM task runs from here
+$StateFile    = Join-Path $Root 'state.json'
+$ReportFile   = Join-Path $Root 'report.txt'
+$TaskName     = 'Bay PC Setup - Windows Updates'
+$PublicDesk   = Join-Path $env:PUBLIC 'Desktop'
+$BusyNote     = Join-Path $PublicDesk 'BAY SETUP - NOT FINISHED, DO NOT USE.txt'
+$DoneNote     = Join-Path $PublicDesk 'BAY SETUP - FINISHED, READ ME.txt'
+$TpsDir       = Join-Path $env:ProgramFiles 'TrackMan Performance Studio'
+$TpsExe       = Join-Path $TpsDir 'TrackMan Performance Studio.exe'
+$TpsShellExe  = Join-Path $TpsDir 'Modules\TrackMan.Gui.Shell.exe'
+$MaxRounds    = 5
+$MaxHours     = 8
+
+$script:Problems = 0
+
+# ---------------------------------------------------------------- helpers
+
+function Write-Result([string]$Status, [string]$Text) {
+    $line = '{0,-9} {1}' -f $Status, $Text
+    $colour = switch ($Status) { 'DONE' { 'Green' } 'WOULD' { 'Cyan' } 'FAILED' { 'Red' } 'CHECK' { 'Yellow' } default { 'Gray' } }
+    Write-Host $line -ForegroundColor $colour
+    if ($Status -eq 'FAILED') { $script:Problems++ }
+    if ($Apply -or $UpdatePhase) { Add-Content -Path $ReportFile -Value $line }
+}
+
+# Every change goes through here, so preview mode cannot change anything
+# and one failed step never stops the rest.
+function Invoke-Step([string]$Name, [scriptblock]$Change) {
+    if (-not $Apply) { Write-Result 'WOULD' $Name; return }
+    try { & $Change | Out-Null; Write-Result 'DONE' $Name }
+    catch { Write-Result 'FAILED' "$Name -- $($_.Exception.Message)" }
+}
+
+function Invoke-Native([string]$Exe, [string[]]$Arguments, [int[]]$OkCodes = @(0)) {
+    & $Exe @Arguments 2>&1 | Out-Null
+    if ($OkCodes -notcontains $LASTEXITCODE) { throw "$Exe returned code $LASTEXITCODE" }
+}
+
+function Set-RegValue([string]$Path, [string]$Name, $Value, [string]$Type) {
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+
+function Test-BayName([string]$Name) {
+    return ($Name -match '^[A-Za-z0-9]([A-Za-z0-9-]{0,13}[A-Za-z0-9])?$') -and ($Name -notmatch '^\d+$')
+}
+
+function Test-Admin {
+    $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Newest installer in Downloads, or next to this script in "installers".
+function Find-Installer([string]$Pattern) {
+    $places = @((Join-Path $PSScriptRoot 'installers'), (Join-Path $env:USERPROFILE 'Downloads')) | Where-Object { Test-Path $_ }
+    if (-not $places) { return $null }
+    Get-ChildItem -Path $places -File |
+        Where-Object { $_.Extension -in '.exe', '.msi' -and $_.Name -match $Pattern } |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
+
+# Refuse to run an installer unless Windows says the maker's signature is valid.
+function Test-Signer([string]$Path, [string]$Maker) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    return ($sig.Status -eq 'Valid') -and ($sig.SignerCertificate.Subject -match $Maker)
+}
+
+# ---------------------------------------------------------------- phase 2: updates
+
+function Complete-Setup([string]$Message) {
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Result 'INFO' $Message
+    $todo = @(
+        '', 'STILL TO DO BY HAND', '-------------------',
+        '[ ] Look above for any line starting FAILED or CHECK',
+        '[ ] Open TeamViewer, sign in, turn on unattended (easy) access',
+        '[ ] Open TPS, sign in, choose the facility',
+        '[ ] Unpin unwanted taskbar items',
+        '[ ] Nvidia Control Panel settings:',
+        '    https://support.trackmangolf.com/hc/en-us/articles/23262882073115-Settings-PC-Graphics-Settings',
+        '[ ] Plug in the iO, then set its network port (speed 1.0 Gbps, jumbo frame 9014):',
+        '    https://support.trackmangolf.com/hc/en-us/articles/34821634737947-TMiO-Trackman-iO-Ethernet-Settings',
+        '[ ] Restart once: TPS should open by itself',
+        '[ ] Hit shots for longer than the screen-off time without touching the mouse:',
+        '    the screen must NOT go dark'
+    )
+    Add-Content -Path $ReportFile -Value $todo
+    Copy-Item -LiteralPath $ReportFile -Destination $DoneNote -Force
+    Remove-Item -LiteralPath $BusyNote -Force -ErrorAction SilentlyContinue
+}
+
+function Invoke-UpdatePhase {
+    try {
+        $state = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
+        $state.Round++
+        $state | ConvertTo-Json | Set-Content -LiteralPath $StateFile
+
+        # Never surprise a customer: give up quietly instead of restarting much later.
+        $age = (Get-Date) - [datetime]::Parse($state.Started, [Globalization.CultureInfo]::InvariantCulture)
+        if ($age.TotalHours -gt $MaxHours) { Complete-Setup 'Update step ran out of time. Finish in Settings > Windows Update.'; return }
+        if ($state.Round -gt $MaxRounds)   { Complete-Setup 'Reached the restart limit. Check Settings > Windows Update.'; return }
+
+        $session = New-Object -ComObject Microsoft.Update.Session
+        # Software only: Windows must not swap the Nvidia driver or flash the BIOS here.
+        $found = $null
+        foreach ($try in 1..5) {
+            try { $found = $session.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software' and BrowseOnly=0"); break }
+            catch { if ($try -eq 5) { throw }; Start-Sleep -Seconds 60 }
+        }
+        $wanted = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $found.Updates) {
+            if (-not $u.EulaAccepted) { Write-Result 'CHECK' "Update needs its terms accepted by you: $($u.Title)"; continue }
+            if ($u.InstallationBehavior.CanRequestUserInput) { Write-Result 'CHECK' "Update needs a person: $($u.Title)"; continue }
+            [void]$wanted.Add($u)
+        }
+        if ($wanted.Count -eq 0) { Complete-Setup 'Windows updates: nothing left to install.'; return }
+
+        $dl = $session.CreateUpdateDownloader(); $dl.Updates = $wanted; [void]$dl.Download()
+        $ready = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $wanted) { if ($u.IsDownloaded) { [void]$ready.Add($u) } }
+        if ($ready.Count -eq 0) { throw 'updates were found but none downloaded' }
+
+        $installer = $session.CreateUpdateInstaller(); $installer.Updates = $ready
+        $result = $installer.Install()
+        $good = 0
+        for ($i = 0; $i -lt $ready.Count; $i++) {
+            if ($result.GetUpdateResult($i).ResultCode -in 2, 3) { $good++; Write-Result 'DONE' "Update: $($ready.Item($i).Title)" }
+            else { Write-Result 'FAILED' "Update: $($ready.Item($i).Title)" }
+        }
+        if ($good -eq 0) { Complete-Setup 'Windows updates did not install. Try Settings > Windows Update.'; return }
+        # Restart even if not required, so the next round can look for follow-on updates.
+        Invoke-Native 'shutdown.exe' @('/r', '/t', '60', '/c', 'Bay setup: restarting to continue Windows updates.')
+    }
+    catch {
+        Write-Result 'FAILED' "Windows updates -- $($_.Exception.Message)"
+        Complete-Setup 'Finish updates in Settings > Windows Update.'
+    }
+}
+
+if ($UpdatePhase) { Invoke-UpdatePhase; return }
+
+# ---------------------------------------------------------------- phase 1: checks and questions
+
+Write-Host ''
+Write-Host $(if ($Apply) { 'BAY PC SETUP - REAL RUN' } else { 'BAY PC SETUP - PREVIEW ONLY, NOTHING WILL CHANGE' }) -ForegroundColor White
+Write-Host ''
+
+if ((($CloseHour - $OpenHour + 24) % 24) -notin 1..18) { throw 'Opening hours must be between 1 and 18 hours long.' }
+
+if ($Apply) {
+    if (-not (Test-Admin)) { throw 'Start this with "2 - RUN SETUP.cmd" so it has administrator rights.' }
+
+    $days = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).InstallDate).TotalDays
+    if ($days -gt 14 -and -not $AllowOldPC) { throw "Windows was installed here $days days ago, so this is not a freshly reset PC. Stopped. Nothing was changed." }
+
+    # If Windows asked for a different admin login, per-user settings would land on the wrong account.
+    $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+    $owner = if ($shell) { (Invoke-CimMethod -InputObject $shell -MethodName GetOwner).User }
+    if ($owner -and $owner -ne $env:USERNAME) { throw "Signed in as '$owner' but running as '$env:USERNAME'. Make '$owner' an administrator first." }
+
+    Write-Host "Setting up the account you are signed in to: $env:USERNAME"
+    while (-not (Test-BayName $BayName)) {
+        $BayName = (Read-Host "New name for this PC, like GOLF-BAY1 (press Enter to keep '$env:COMPUTERNAME')").Trim()
+        if (-not $BayName) { $BayName = $env:COMPUTERNAME; break }
+    }
+    Write-Host ''
+    Write-Host "This will set up '$BayName', install programs, accept their license terms, and restart several times." -ForegroundColor Yellow
+    if ((Read-Host 'Type YES to start') -cne 'YES') { Write-Host 'Stopped. Nothing was changed.'; return }
+
+    New-Item -ItemType Directory -Path $Root -Force | Out-Null
+    Set-Content -Path $ReportFile -Value "Bay PC setup: $BayName, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+    Set-Content -Path $BusyNote -Value 'Setup is still running and this PC will restart by itself. Do not use it for customers yet.'
+    Remove-Item -LiteralPath $DoneNote -Force -ErrorAction SilentlyContinue
+}
+elseif (-not $BayName) { $BayName = '(the name you type, or unchanged)' }
+
+# Hardware facts that matter for TPS. Information only.
+$cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+$ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+$gpu = (Get-CimInstance Win32_VideoController).Name -join ', '
+Write-Result 'INFO' "Processor: $cpu"
+Write-Result 'INFO' "Memory: $ram GB"
+Write-Result 'INFO' "Graphics: $gpu"
+if ($cpu -match 'AMD') { Write-Result 'CHECK' 'TrackMan says TPS does not support AMD processors.' }
+if ($cpu -match 'i[579]-1[34]\d{3}') { Write-Result 'CHECK' '13th/14th gen Intel: make sure the BIOS is up to date (known crash problem).' }
+if ($ram -lt 30) { Write-Result 'CHECK' 'TrackMan asks for 32 GB of memory.' }
+if ($gpu -notmatch 'NVIDIA') { Write-Result 'CHECK' 'No Nvidia card seen by Windows. It may appear after the driver is installed.' }
+
+# ---------------------------------------------------------------- programs (TPS first, in case it needs clicks)
+
+if (Test-Path -LiteralPath $TpsExe) { Write-Result 'SKIP' 'TPS is already installed' }
+else {
+    $tps = Find-Installer 'trackman|\bTPS'
+    if (-not $tps) { Write-Result 'CHECK' 'No TPS installer found in Downloads. Install TPS by hand, then run this again.' }
+    elseif (-not (Test-Signer $tps.FullName 'trackman')) { Write-Result 'CHECK' "Not running $($tps.Name): it is not validly signed by TrackMan." }
+    else {
+        Invoke-Step "Install TPS from $($tps.Name)" {
+            if ($tps.Extension -eq '.msi') {
+                $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$($tps.FullName)`"", '/qn', '/norestart' -PassThru
+            }
+            else {
+                Write-Host '>>> Click through the TPS installer now. After that you can walk away. <<<' -ForegroundColor Yellow
+                $p = Start-Process -FilePath $tps.FullName -PassThru
+            }
+            $null = $p.Handle   # keeps ExitCode readable
+            $p.WaitForExit()
+            if ($p.ExitCode -notin 0, 1641, 3010) { throw "installer returned code $($p.ExitCode)" }
+            if (-not (Test-Path -LiteralPath $TpsExe)) { throw "installer finished, but TPS is not in $TpsDir" }
+        }
+    }
+}
+
+$nv = Find-Installer '^\d{3}\.\d{2}.*(desktop|notebook).*\.exe$'
+if (-not $nv) { Write-Result 'CHECK' 'No Nvidia driver found in Downloads. Install the Studio driver by hand.' }
+elseif (-not (Test-Signer $nv.FullName 'nvidia')) { Write-Result 'CHECK' "Not running $($nv.Name): it is not validly signed by Nvidia." }
+else {
+    if ($nv.Name -notmatch 'nsd') { Write-Result 'CHECK' "$($nv.Name) looks like the Game Ready driver. TrackMan recommends Studio." }
+    Invoke-Step "Install Nvidia driver from $($nv.Name) (screen may flicker)" {
+        $p = Start-Process -FilePath $nv.FullName -ArgumentList '-s', '-noreboot' -PassThru
+        $null = $p.Handle
+        $p.WaitForExit()
+        if ($p.ExitCode -notin 0, 1) { throw "installer returned code $($p.ExitCode)" }   # 1 = installed, restart needed
+    }
+}
+
+if ((Test-Path "$env:ProgramFiles\TeamViewer\TeamViewer.exe") -or (Test-Path "${env:ProgramFiles(x86)}\TeamViewer\TeamViewer.exe")) {
+    Write-Result 'SKIP' 'TeamViewer is already installed'
+}
+elseif (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+    Write-Result 'CHECK' 'Windows installer tool (winget) is not ready. Install TeamViewer by hand.'
+}
+else {
+    Invoke-Step 'Install TeamViewer (full version)' {
+        Invoke-Native 'winget.exe' @('install', '--id', 'TeamViewer.TeamViewer', '--exact', '--source', 'winget', '--silent',
+            '--disable-interactivity', '--accept-package-agreements', '--accept-source-agreements')
+    }
+}
+
+# ---------------------------------------------------------------- power
+
+Invoke-Step 'PC never sleeps or hibernates while plugged in' {
+    Invoke-Native 'powercfg.exe' @('/change', 'standby-timeout-ac', '0')
+    Invoke-Native 'powercfg.exe' @('/change', 'hibernate-timeout-ac', '0')
+}
+Invoke-Step "Screen turns off after $ScreenOffMinutes minutes" { Invoke-Native 'powercfg.exe' @('/change', 'monitor-timeout-ac', "$ScreenOffMinutes") }
+Invoke-Step 'USB power saving off' {
+    Invoke-Native 'powercfg.exe' @('/setacvalueindex', 'SCHEME_CURRENT', '2a737441-1930-4402-8d77-b2bebba308a3', '48e6b7a6-50f5-4782-a5d4-53bb8f07e226', '0')
+    Invoke-Native 'powercfg.exe' @('/setactive', 'SCHEME_CURRENT')
+}
+Invoke-Step 'PCI Express power saving off' {
+    Invoke-Native 'powercfg.exe' @('/setacvalueindex', 'SCHEME_CURRENT', '501a4d13-42af-4429-9fd1-a8218c268e20', 'ee12f906-d277-404b-b6da-e5fa1a576df5', '0')
+    Invoke-Native 'powercfg.exe' @('/setactive', 'SCHEME_CURRENT')
+}
+Invoke-Step 'Windows power mode: Best Performance' { Invoke-Native 'powercfg.exe' @('/overlaysetactive', 'ded574b5-45a0-4f42-8737-46345c09c238') }
+
+# ---------------------------------------------------------------- network ports: power saving only, applied at the restart
+
+foreach ($nic in @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object MediaType -eq '802.3')) {
+    if ($nic.InterfaceDescription -match 'USB') { Write-Result 'CHECK' "$($nic.Name) is a USB network adapter. Do not use it for the iO." }
+    $props = @(Get-NetAdapterAdvancedProperty -Name $nic.Name -ErrorAction SilentlyContinue |
+        Where-Object { $_.RegistryKeyword -in '*EEE', 'AdvancedEEE', 'EnableGreenEthernet', 'PowerSavingMode' -and "$($_.RegistryValue)" -ne '0' })
+    foreach ($prop in $props) {
+        Invoke-Step "$($nic.Name): turn off $($prop.DisplayName)" {
+            Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword $prop.RegistryKeyword -RegistryValue 0 -NoRestart
+        }
+    }
+    $pm = Get-NetAdapterPowerManagement -Name $nic.Name -ErrorAction SilentlyContinue
+    if ($pm -and "$($pm.AllowComputerToTurnOffDevice)" -eq 'Enabled') {
+        Invoke-Step "$($nic.Name): Windows may not turn this port off" {
+            $pm.AllowComputerToTurnOffDevice = 'Disabled'
+            $pm | Set-NetAdapterPowerManagement -NoRestart
+        }
+    }
+}
+
+# ---------------------------------------------------------------- Windows settings
+
+Invoke-Step 'Clock sets itself automatically' {
+    Set-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' 'Type' 'NTP' 'String'
+    Set-Service -Name W32Time -StartupType Automatic
+    Restart-Service -Name W32Time
+}
+Write-Result 'INFO' "Time zone is $((Get-TimeZone).DisplayName). Change it in Settings if that is wrong."
+
+Invoke-Step "Windows will not restart for updates between ${OpenHour}:00 and ${CloseHour}:00" {
+    $ux = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+    Set-RegValue $ux 'SmartActiveHoursState' 0 'DWord'
+    Set-RegValue $ux 'ActiveHoursStart' $OpenHour 'DWord'
+    Set-RegValue $ux 'ActiveHoursEnd' $CloseHour 'DWord'
+}
+
+if ($env:COMPUTERNAME -eq $BayName) { Write-Result 'SKIP' "PC is already named $BayName" }
+else { Invoke-Step "Name this PC $BayName" { Rename-Computer -NewName $BayName -Force -WarningAction SilentlyContinue } }
+
+# ---------------------------------------------------------------- TPS settings
+
+if ((Test-Path -LiteralPath $TpsExe) -or -not $Apply) {
+    Invoke-Step 'TPS uses the Nvidia card' {
+        foreach ($exe in @($TpsExe, $TpsShellExe) | Where-Object { Test-Path -LiteralPath $_ }) {
+            Set-RegValue 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $exe 'GpuPreference=2;' 'String'
+        }
+    }
+    Invoke-Step 'TPS opens when this account signs in' {
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'TrackMan Performance Studio.lnk'))
+        $link.TargetPath = $TpsExe
+        $link.WorkingDirectory = $TpsDir
+        $link.Save()
+    }
+}
+else { Write-Result 'CHECK' 'TPS is not installed, so its auto-start and graphics settings were skipped. Install it and run this again.' }
+
+# ---------------------------------------------------------------- startup apps: same switch as Task Manager, so easy to undo
+
+$keep = 'trackman|securityhealth'
+$approved = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved'
+$offValue = [byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+$sources = @(
+    @{ Run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run';             Ok = "HKCU:\$approved\Run" },
+    @{ Run = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run';             Ok = "HKLM:\$approved\Run" },
+    @{ Run = 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'; Ok = "HKLM:\$approved\Run32" }
+)
+foreach ($s in $sources) {
+    $key = Get-Item -LiteralPath $s.Run -ErrorAction SilentlyContinue
+    if (-not $key) { continue }
+    foreach ($name in $key.GetValueNames()) {
+        if (-not $name -or "$name $($key.GetValue($name))" -match $keep) { continue }
+        Invoke-Step "Startup app off: $name" { Set-RegValue $s.Ok $name $offValue 'Binary' }
+    }
+}
+$folders = @(
+    @{ Dir = [Environment]::GetFolderPath('Startup');       Ok = "HKCU:\$approved\StartupFolder" },
+    @{ Dir = [Environment]::GetFolderPath('CommonStartup'); Ok = "HKLM:\$approved\StartupFolder" }
+)
+foreach ($f in $folders) {
+    foreach ($item in @(Get-ChildItem -LiteralPath $f.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' -and $_.Name -notmatch $keep })) {
+        Invoke-Step "Startup app off: $($item.Name)" { Set-RegValue $f.Ok $item.Name $offValue 'Binary' }
+    }
+}
+
+# ---------------------------------------------------------------- desktop and taskbar
+
+$desk = [Environment]::GetFolderPath('Desktop')
+$icons = @(Get-ChildItem -LiteralPath $desk, $PublicDesk -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.lnk', '.url')
+if ($icons) {
+    Invoke-Step "Move $($icons.Count) desktop shortcuts into a 'Desktop Items' folder" {
+        $box = Join-Path $desk 'Desktop Items'
+        New-Item -ItemType Directory -Path $box -Force | Out-Null
+        $icons | Move-Item -Destination $box -Force
+    }
+}
+Invoke-Step 'Taskbar hides itself, desktop icons large' {
+    Set-RegValue 'HKCU:\Software\Microsoft\Windows\Shell\Bags\1\Desktop' 'IconSize' 96 'DWord'
+    $path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3'
+    $bytes = (Get-ItemProperty -LiteralPath $path).Settings
+    $bytes[8] = $bytes[8] -bor 1
+    Set-ItemProperty -LiteralPath $path -Name Settings -Value $bytes
+    # Force-stopped so it cannot save the old values over these. Windows starts it again.
+    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+
+# ---------------------------------------------------------------- hand over to the update phase
+
+if (-not $Apply) {
+    Write-Result 'WOULD' "Restart, then install Windows updates (up to $MaxRounds restarts), then leave a checklist on the desktop"
+    Write-Host ''
+    Write-Host 'Preview finished. Nothing was changed.' -ForegroundColor White
+    return
+}
+
+try {
+    $copy = Join-Path $Root 'Setup-BayPC.ps1'
+    if ($PSCommandPath -ne $copy) { Copy-Item -LiteralPath $PSCommandPath -Destination $copy -Force }
+    @{ Round = 0; Started = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -LiteralPath $StateFile
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$copy`" -UpdatePhase"
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $trigger.Delay = 'PT1M'
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 4) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $null = Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force
+    Write-Host ''
+    Write-Host "First part finished with $script:Problems problem(s). Restarting in 60 seconds to install updates." -ForegroundColor Green
+    Write-Host 'You can walk away. It is finished when the desktop note says FINISHED.'
+    Invoke-Native 'shutdown.exe' @('/r', '/t', '60', '/c', 'Bay setup: restarting to install Windows updates.')
+}
+catch {
+    Write-Result 'FAILED' "Could not schedule updates -- $($_.Exception.Message)"
+    Complete-Setup 'Restart the PC and run Windows Update by hand.'
+}
