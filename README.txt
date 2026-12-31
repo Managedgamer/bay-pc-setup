@@ -20,6 +20,15 @@ Never run the real setup on your own computer or on a bay that is in use.
 5. The PC restarts by itself, up to 5 times. It is finished when the desktop
    note says FINISHED. That note lists the results and what is left to do.
 
+6. Sign in to TPS, plug the iO straight into the PC and open one Virtual Golf
+   course. Close TPS, then double-click "3 - FINISH" in the same folder.
+   Do this only when nobody is playing: the iO disconnects for a few seconds.
+   Restart the PC afterward and check that TPS still sees the iO.
+
+   If TPS cannot find the iO after that, turn IPv6 back on: press Win+R, enter
+   ncpa.cpl, right-click the iO's port, Properties, tick Internet Protocol
+   Version 6, OK.
+
 Safe to run again: it skips programs already installed and settings already
 correct. It does not update a TPS that is already installed.
 

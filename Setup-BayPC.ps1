@@ -4,6 +4,7 @@
 
   Preview (default):  shows what would change. Changes nothing.
   Real run:           -Apply
+  After TPS sign-in:  -Finish -Apply   (iO port, Virtual Golf graphics; no installs, no restart)
 
   Runs on the Windows PowerShell 5.1 that ships with Windows. Keep this file ASCII only.
   No passwords or PINs belong in this file.
@@ -11,6 +12,7 @@
 [CmdletBinding()]
 param(
     [switch]$Apply,
+    [switch]$Finish,
     [string]$BayName,
     [int]$ScreenOffMinutes = 20,
     # Windows will not restart itself for updates between these hours (max 18 hour window).
@@ -138,6 +140,169 @@ function Test-Signer([string]$Path, [string]$Maker) {
     return ($sig.Status -eq 'Valid') -and ($sig.SignerCertificate.Subject -match $Maker)
 }
 
+# ---------------------------------------------------------------- TrackMan guide settings (used by setup and by finish)
+
+# The three tick boxes on a network adapter's Power Management tab in Device Manager.
+function Get-DevicePower([string]$Class, [string]$DeviceId) {
+    if (-not (Test-Admin)) { throw 'needs administrator rights to read' }
+    @(Get-CimInstance -Namespace root/wmi -ClassName $Class -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceName.StartsWith($DeviceId, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+function Set-NetworkPower {
+    $boxes = @(
+        @{ Class = 'MSNdis_DeviceWakeOnMagicPacketOnly'; Prop = 'EnableWakeOnMagicPacketOnly'; Text = 'untick "Only allow a magic packet to wake the computer"' },
+        @{ Class = 'MSPower_DeviceWakeEnable';           Prop = 'Enable';                      Text = 'untick "Allow this device to wake the computer"' },
+        @{ Class = 'MSPower_DeviceEnable';               Prop = 'Enable';                      Text = 'untick "Allow the computer to turn off this device"' }
+    )
+    foreach ($nic in @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object Status -ne 'Not Present')) {
+        foreach ($box in $boxes) {
+            Invoke-Step "$($nic.Name): $($box.Text)" {
+                foreach ($row in Get-DevicePower $box.Class $nic.PnPDeviceID) { Set-CimInstance -InputObject $row -Property @{ $box.Prop = $false } }
+                if (Get-DevicePower $box.Class $nic.PnPDeviceID | Where-Object $box.Prop) { throw 'Windows did not keep the change' }
+            } { -not (Get-DevicePower $box.Class $nic.PnPDeviceID | Where-Object $box.Prop) }
+        }
+        if ($nic.MediaType -ne '802.3') { continue }
+        if ($nic.InterfaceDescription -match 'USB') { Write-Result 'CHECK' "$($nic.Name) is a USB network adapter. Do not use it for the iO." }
+        $props = @(Get-NetAdapterAdvancedProperty -Name $nic.Name -ErrorAction SilentlyContinue |
+            Where-Object { $_.RegistryKeyword -in '*EEE', 'AdvancedEEE', 'EnableGreenEthernet', 'PowerSavingMode' })
+        foreach ($prop in $props) {
+            Invoke-Step "$($nic.Name): $($prop.DisplayName) off" {
+                Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword $prop.RegistryKeyword -RegistryValue 0 -NoRestart
+            } { "$($prop.RegistryValue)" -eq '0' }
+        }
+    }
+}
+
+# Nvidia's own settings interface (the one Nvidia Control Panel uses). Values:
+#   power management: Normal, and low latency mode: Ultra (three linked values).
+$NvWanted = [ordered]@{ '1057EB71' = 0; '007BA09E' = 1; '0005F543' = 2; '10835000' = 1 }
+$NvSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class BayNv {
+    const int Size = 12320, IdAt = 4100, ValueAt = 8220;
+    [DllImport("nvapi64.dll", EntryPoint = "nvapi_QueryInterface", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr Query(uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int Fn0();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FnOut(out IntPtr a);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int Fn1(IntPtr a);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FnProfile(IntPtr s, out IntPtr p);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FnGet(IntPtr s, IntPtr p, uint id, IntPtr v, ref uint x);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FnSet(IntPtr s, IntPtr p, IntPtr v, uint x, uint y);
+    static T Fn<T>(uint id) {
+        IntPtr p = Query(id);
+        if (p == IntPtr.Zero) throw new Exception("this Nvidia driver does not offer that setting");
+        return (T)(object)Marshal.GetDelegateForFunctionPointer(p, typeof(T));
+    }
+    static void Ok(int code, string what) { if (code != 0) throw new Exception("Nvidia " + what + " returned " + code); }
+    static void Clear(IntPtr b) { Marshal.Copy(new byte[Size], 0, b, Size); Marshal.WriteInt32(b, 0, 0x10000 | Size); }
+    // values == null: read only. save == false: change in memory only, then forget.
+    public static int[] Run(uint[] ids, int[] values, bool save) {
+        IntPtr s, p, b = Marshal.AllocHGlobal(Size);
+        int[] now = new int[ids.Length];
+        try {
+            Ok(Fn<Fn0>(0x0150E828)(), "start");
+            Ok(Fn<FnOut>(0x0694D52E)(out s), "session");
+            try {
+                Ok(Fn<Fn1>(0x375DBD6B)(s), "load");
+                Ok(Fn<FnProfile>(0x617BFF9F)(s, out p), "profile");
+                if (values != null) {
+                    for (int i = 0; i < ids.Length; i++) {
+                        Clear(b);
+                        Marshal.WriteInt32(b, IdAt, unchecked((int)ids[i]));
+                        Marshal.WriteInt32(b, ValueAt, values[i]);
+                        Ok(Fn<FnSet>(0x8A2CF5F5)(s, p, b, 0, 0), "set " + ids[i].ToString("X8"));
+                    }
+                    if (save) Ok(Fn<Fn1>(0xFCBC7E14)(s), "save");
+                }
+                for (int i = 0; i < ids.Length; i++) {
+                    uint x = 0;
+                    Clear(b);
+                    int code = Fn<FnGet>(0xEA99498D)(s, p, ids[i], b, ref x);
+                    now[i] = code == 0 ? Marshal.ReadInt32(b, ValueAt) : -1;   // -1 = never set
+                }
+            }
+            finally { Fn<Fn1>(0xDAD9CFF8)(s); }
+        }
+        finally { Marshal.FreeHGlobal(b); }
+        return now;
+    }
+}
+'@
+function Invoke-Nvidia([switch]$Write, [switch]$Save) {
+    if (-not ('BayNv' -as [type])) { Add-Type -TypeDefinition $NvSource }
+    $ids = [uint32[]]@($NvWanted.Keys | ForEach-Object { [Convert]::ToUInt32($_, 16) })
+    $values = if ($Write) { [int[]]@($NvWanted.Values) } else { $null }
+    return ([BayNv]::Run($ids, $values, [bool]$Save) -join ',')
+}
+
+function Set-NvidiaPanel {
+    if (-not (Test-Path "$env:SystemRoot\System32\nvapi64.dll")) { Write-Result 'CHECK' 'Nvidia settings skipped: no Nvidia driver yet.'; return }
+    $target = $NvWanted.Values -join ','
+    Invoke-Step 'Nvidia: Low Latency = Ultra, Power Management = Normal' {
+        $null = Invoke-Nvidia -Write -Save
+        if ((Invoke-Nvidia) -ne $target) { throw 'Nvidia did not keep the change' }
+    } { (Invoke-Nvidia) -eq $target }
+}
+
+# TPS plus every Virtual Golf program. The golf ones only exist after TPS has downloaded them.
+function Get-TpsPrograms {
+    @($TpsExe, $TpsShellExe) | Where-Object { Test-Path -LiteralPath $_ }
+    Get-ChildItem -Path (Join-Path $env:ProgramData 'TrackMan\Virtual Golf*\staging') -Filter '_trackman*.exe' -File -Recurse -Depth 3 -Force -ErrorAction SilentlyContinue |
+        ForEach-Object FullName
+}
+function Set-TpsGraphics {
+    foreach ($exe in @(Get-TpsPrograms)) {
+        $gpuKey = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+        Invoke-Step "High Performance graphics: $(Split-Path $exe -Leaf)" { Set-RegValue $gpuKey $exe 'GpuPreference=2;' 'String' } {
+            (Get-RegValue $gpuKey $exe) -match 'GpuPreference=2;'
+        }
+    }
+}
+
+# The iO's port is wired, connected, and is not the one leading to the internet.
+function Find-IoPort {
+    @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
+        $_.MediaType -eq '802.3' -and $_.Status -eq 'Up' -and
+        -not (Get-NetRoute -InterfaceIndex $_.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    })
+}
+function Set-IoPort {
+    $ports = @(Find-IoPort)
+    if ($ports.Count -ne 1) {
+        Write-Result 'CHECK' "iO port settings skipped: found $($ports.Count) wired ports without internet, need exactly 1. Is the iO on and plugged straight into this PC?"
+        return
+    }
+    $io = $ports[0]
+    if ($Apply -and (Read-Host "Is the iO plugged into '$($io.Name)' ($($io.InterfaceDescription))? (y/n)") -notmatch '^\s*y') {
+        Write-Result 'CHECK' 'iO port settings skipped: you said that is not the iO.'
+        return
+    }
+    $speed = Get-NetAdapterAdvancedProperty -Name $io.Name -RegistryKeyword '*SpeedDuplex' -ErrorAction SilentlyContinue
+    $portReady = "$($speed.RegistryValue)" -eq '6' -and $io.LinkSpeed -eq '1 Gbps' -and
+        -not (Get-NetAdapterBinding -Name $io.Name -ComponentID 'ms_tcpip6').Enabled
+    if ($speed -and $speed.ValidRegistryValues -contains '6') {   # 6 = 1 Gbps full duplex in every Windows driver
+        Invoke-Step "$($io.Name) (iO): Speed & Duplex = 1 Gbps full duplex" {
+            Set-NetAdapterAdvancedProperty -Name $io.Name -RegistryKeyword '*SpeedDuplex' -RegistryValue 6 -NoRestart
+        } { "$($speed.RegistryValue)" -eq '6' }
+    }
+    else { Write-Result 'CHECK' "$($io.Name) (iO): no 1 Gbps full duplex choice, left on its current setting." }
+    Invoke-Step "$($io.Name) (iO): IPv6 off" { Disable-NetAdapterBinding -Name $io.Name -ComponentID 'ms_tcpip6' } {
+        -not (Get-NetAdapterBinding -Name $io.Name -ComponentID 'ms_tcpip6').Enabled
+    }
+    Invoke-Step "$($io.Name) (iO): restart the port and check it runs at 1 Gbps" {
+        Restart-NetAdapter -Name $io.Name
+        $link = $null
+        foreach ($try in 1..15) {
+            Start-Sleep -Seconds 2
+            $link = Get-NetAdapter -Name $io.Name
+            if ($link.Status -eq 'Up') { break }
+        }
+        if ($link.Status -ne 'Up') { throw 'the port did not reconnect. Unplug the iO cable and plug it back in.' }
+        if ($link.LinkSpeed -ne '1 Gbps') { throw "connected at $($link.LinkSpeed), not 1 Gbps. Try another cable." }
+    } { $portReady }
+}
+
 # ---------------------------------------------------------------- phase 2: updates
 
 function Complete-Setup([string]$Message) {
@@ -149,13 +314,14 @@ function Complete-Setup([string]$Message) {
         '[ ] Open TeamViewer, sign in, turn on unattended (easy) access',
         '[ ] Open TPS, sign in, choose the facility',
         '[ ] Unpin unwanted taskbar items',
-        '[ ] Nvidia Control Panel settings:',
-        '    https://support.trackmangolf.com/hc/en-us/articles/23262882073115-Settings-PC-Graphics-Settings',
-        '[ ] Plug in the iO, then set its network port (speed 1.0 Gbps, jumbo frame 9014):',
-        '    https://support.trackmangolf.com/hc/en-us/articles/34821634737947-TMiO-Trackman-iO-Ethernet-Settings',
+        '[ ] In TPS, set graphics quality to Medium unless the card is an RTX 4080, 5080 or better',
+        '[ ] Plug the iO straight into this PC and open one Virtual Golf course',
+        '[ ] Double-click "3 - FINISH" in the setup folder (in Downloads)',
         '[ ] Restart once: TPS should open by itself',
         '[ ] Hit shots for longer than the screen-off time without touching the mouse:',
-        '    the screen must NOT go dark'
+        '    the screen must NOT go dark',
+        '[ ] Optional, from the TrackMan guide: turn on File & Network Sharing. Not done for you',
+        '    because it lets other devices on the network see this PC'
     )
     Add-Content -Path $ReportFile -Value $todo
     Copy-Item -LiteralPath $ReportFile -Destination $DoneNote -Force
@@ -231,14 +397,40 @@ if ($Apply) {
         throw 'Setup already ran and is still finishing Windows updates. Restart the PC and wait for the FINISHED note. Nothing was changed.'
     }
 
-    $days = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).InstallDate).TotalDays
-    if ($days -gt 14 -and -not $AllowOldPC) { throw "Windows was installed here $days days ago, so this is not a freshly reset PC. Stopped. Nothing was changed." }
+    if (-not $Finish) {
+        $days = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).InstallDate).TotalDays
+        if ($days -gt 14 -and -not $AllowOldPC) { throw "Windows was installed here $days days ago, so this is not a freshly reset PC. Stopped. Nothing was changed." }
+    }
 
     # If Windows asked for a different admin login, per-user settings would land on the wrong account.
     $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
     $owner = if ($shell) { (Invoke-CimMethod -InputObject $shell -MethodName GetOwner).User }
     if ($owner -and $owner -ne $env:USERNAME) { throw "Signed in as '$owner' but running as '$env:USERNAME'. Make '$owner' an administrator first." }
 
+    New-Item -ItemType Directory -Path $Root -Force | Out-Null
+}
+
+if ($Finish) {
+    if ($Apply) {
+        Write-Host 'Do this only when nobody is playing: the iO will disconnect for a few seconds.' -ForegroundColor Yellow
+        if ((Read-Host 'Type YES to start') -cne 'YES') { Write-Host 'Stopped. Nothing was changed.'; return }
+        Add-Content -Path $ReportFile -Value '', "FINISH STEP, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+    }
+    Set-NetworkPower
+    Set-NvidiaPanel
+    Set-TpsGraphics
+    if (-not (@(Get-TpsPrograms) -match '_trackman')) { Write-Result 'CHECK' 'No Virtual Golf programs found yet. Open a course in TPS once, then run this again.' }
+    Set-IoPort
+    Write-Host ''
+    if ($Apply) {
+        if (Test-Path -LiteralPath $DoneNote) { Copy-Item -LiteralPath $ReportFile -Destination $DoneNote -Force }
+        Write-Host "Finished with $script:Problems problem(s). Restart the PC when convenient, then check TPS still sees the iO." -ForegroundColor Green
+    }
+    else { Write-Host 'Preview finished. Nothing was changed.' }
+    return
+}
+
+if ($Apply) {
     Write-Host "Setting up the account you are signed in to: $env:USERNAME"
     while (-not (Test-BayName $BayName)) {
         $BayName = (Read-Host "New name for this PC, like GOLF-BAY1 (press Enter to keep '$env:COMPUTERNAME')").Trim()
@@ -248,7 +440,6 @@ if ($Apply) {
     Write-Host "This will set up '$BayName', install programs, accept their license terms, and restart several times." -ForegroundColor Yellow
     if ((Read-Host 'Type YES to start') -cne 'YES') { Write-Host 'Stopped. Nothing was changed.'; return }
 
-    New-Item -ItemType Directory -Path $Root -Force | Out-Null
     Set-Content -Path $ReportFile -Value "Bay PC setup: $BayName, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
     Set-Content -Path $BusyNote -Value 'Setup is still running and this PC will restart by itself. Do not use it for customers yet.'
     Remove-Item -LiteralPath $DoneNote -Force -ErrorAction SilentlyContinue
@@ -352,25 +543,10 @@ Invoke-Step 'Windows power mode: Best Performance' { Invoke-Native 'powercfg.exe
     (Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' 'ActiveOverlayAcPowerScheme') -eq 'ded574b5-45a0-4f42-8737-46345c09c238'
 }
 
-# ---------------------------------------------------------------- network ports: power saving only, applied at the restart
+# ---------------------------------------------------------------- TrackMan guide: network and Nvidia
 
-foreach ($nic in @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object MediaType -eq '802.3')) {
-    if ($nic.InterfaceDescription -match 'USB') { Write-Result 'CHECK' "$($nic.Name) is a USB network adapter. Do not use it for the iO." }
-    $props = @(Get-NetAdapterAdvancedProperty -Name $nic.Name -ErrorAction SilentlyContinue |
-        Where-Object { $_.RegistryKeyword -in '*EEE', 'AdvancedEEE', 'EnableGreenEthernet', 'PowerSavingMode' -and "$($_.RegistryValue)" -ne '0' })
-    foreach ($prop in $props) {
-        Invoke-Step "$($nic.Name): turn off $($prop.DisplayName)" {
-            Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword $prop.RegistryKeyword -RegistryValue 0 -NoRestart
-        }
-    }
-    $pm = Get-NetAdapterPowerManagement -Name $nic.Name -ErrorAction SilentlyContinue
-    if ($pm -and "$($pm.AllowComputerToTurnOffDevice)" -eq 'Enabled') {
-        Invoke-Step "$($nic.Name): Windows may not turn this port off" {
-            $pm.AllowComputerToTurnOffDevice = 'Disabled'
-            $pm | Set-NetAdapterPowerManagement -NoRestart
-        }
-    }
-}
+Set-NetworkPower
+Set-NvidiaPanel
 
 # ---------------------------------------------------------------- Windows settings
 
@@ -400,14 +576,7 @@ else { Invoke-Step "Name this PC $BayName" { Rename-Computer -NewName $BayName -
 # ---------------------------------------------------------------- TPS settings
 
 if ((Test-Path -LiteralPath $TpsExe) -or -not $Apply) {
-    Invoke-Step 'TPS uses the Nvidia card' {
-        foreach ($exe in @($TpsExe, $TpsShellExe) | Where-Object { Test-Path -LiteralPath $_ }) {
-            Set-RegValue 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $exe 'GpuPreference=2;' 'String'
-        }
-    } {
-        $exes = @($TpsExe, $TpsShellExe) | Where-Object { Test-Path -LiteralPath $_ }
-        $exes -and -not ($exes | Where-Object { (Get-RegValue 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $_) -notmatch 'GpuPreference=2;' })
-    }
+    if ($Apply) { Set-TpsGraphics } else { Write-Result 'WOULD' 'Set TPS to High Performance graphics' }
     Invoke-Step 'TPS opens when this account signs in' {
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'TrackMan Performance Studio.lnk'))
         $link.TargetPath = $TpsExe
