@@ -31,6 +31,9 @@ $PublicDesk   = Join-Path $env:PUBLIC 'Desktop'
 $BusyNote     = Join-Path $PublicDesk 'BAY SETUP - NOT FINISHED, DO NOT USE.txt'
 $DoneNote     = Join-Path $PublicDesk 'BAY SETUP - FINISHED, READ ME.txt'
 $TpsDir       = Join-Path $env:ProgramFiles 'TrackMan Performance Studio'
+if (-not (Test-Path -LiteralPath $TpsDir) -and (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\TrackMan Performance Studio")) {
+    $TpsDir   = "${env:ProgramFiles(x86)}\TrackMan Performance Studio"
+}
 $TpsExe       = Join-Path $TpsDir 'TrackMan Performance Studio.exe'
 $TpsShellExe  = Join-Path $TpsDir 'Modules\TrackMan.Gui.Shell.exe'
 $MaxRounds    = 5
@@ -50,10 +53,18 @@ function Write-Result([string]$Status, [string]$Text) {
 
 # Every change goes through here, so preview mode cannot change anything
 # and one failed step never stops the rest.
-function Invoke-Step([string]$Name, [scriptblock]$Change) {
-    if (-not $Apply) { Write-Result 'WOULD' $Name; return }
-    try { & $Change | Out-Null; Write-Result 'DONE' $Name }
-    catch { Write-Result 'FAILED' "$Name -- $($_.Exception.Message)" }
+# $StepAlready returns true when there is nothing to do, so running twice is harmless.
+# The odd variable names matter: the blocks can see this function's variables, so
+# a plain $Name here would hide a $name used by the calling code.
+function Invoke-Step([string]$StepText, [scriptblock]$StepChange, [scriptblock]$StepAlready) {
+    if ($StepAlready) {
+        $stepDone = $false
+        try { $stepDone = [bool](& $StepAlready) } catch { $stepDone = $false }
+        if ($stepDone) { Write-Result 'SKIP' "$StepText (already done)"; return }
+    }
+    if (-not $Apply) { Write-Result 'WOULD' $StepText; return }
+    try { & $StepChange | Out-Null; Write-Result 'DONE' $StepText }
+    catch { Write-Result 'FAILED' "$StepText -- $($_.Exception.Message)" }
 }
 
 function Invoke-Native([string]$Exe, [string[]]$Arguments, [int[]]$OkCodes = @(0)) {
@@ -64,6 +75,43 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments, [int[]]$OkCodes = @(0
 function Set-RegValue([string]$Path, [string]$Name, $Value, [string]$Type) {
     if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
     New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+
+function Get-RegValue([string]$Path, [string]$Name) {
+    $key = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($key) { $key.GetValue($Name) }
+}
+
+# Plugged-in value of a power setting. Reads the hex numbers, so it works in any language.
+function Get-PowerValue([string]$Group, [string]$Setting) {
+    $hex = [regex]::Matches(((& powercfg.exe /q SCHEME_CURRENT $Group $Setting) -join "`n"), '0x[0-9a-fA-F]{8}')
+    if ($hex.Count -ge 2) { [Convert]::ToInt64($hex[$hex.Count - 2].Value, 16) }
+}
+
+# Looks in Windows' own list of installed programs, wherever they were installed.
+function Get-InstalledApp([string]$Pattern) {
+    foreach ($root in 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node', 'HKCU:\SOFTWARE') {
+        foreach ($key in @(Get-ChildItem "$root\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue)) {
+            $name = $key.GetValue('DisplayName')
+            if ($name -match $Pattern) { return [pscustomobject]@{ Name = $name; Version = $key.GetValue('DisplayVersion') } }
+        }
+    }
+}
+
+# True if something already opens TPS at sign-in, so it never opens twice.
+function Test-TpsAutoStart {
+    $run = 'Software\Microsoft\Windows\CurrentVersion\Run'
+    foreach ($path in "HKCU:\$run", "HKLM:\$run", 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+        $key = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        if ($key) { foreach ($n in $key.GetValueNames()) { if ("$($key.GetValue($n))" -match 'TrackMan Performance Studio\.exe') { return $true } } }
+    }
+    $wsh = New-Object -ComObject WScript.Shell
+    foreach ($dir in [Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup')) {
+        foreach ($lnk in @(Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
+            if ($wsh.CreateShortcut($lnk.FullName).TargetPath -match 'TrackMan Performance Studio\.exe$') { return $true }
+        }
+    }
+    return $false
 }
 
 function Test-BayName([string]$Name) {
@@ -175,6 +223,14 @@ if ((($CloseHour - $OpenHour + 24) % 24) -notin 1..18) { throw 'Opening hours mu
 if ($Apply) {
     if (-not (Test-Admin)) { throw 'Start this with "2 - RUN SETUP.cmd" so it has administrator rights.' }
 
+    $script:Lock = New-Object Threading.Mutex($false, 'Global\BayPCSetup')
+    $mine = $false
+    try { $mine = $script:Lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
+    if (-not $mine) { throw 'Setup is already running in another window. Nothing was changed.' }
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        throw 'Setup already ran and is still finishing Windows updates. Restart the PC and wait for the FINISHED note. Nothing was changed.'
+    }
+
     $days = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).InstallDate).TotalDays
     if ($days -gt 14 -and -not $AllowOldPC) { throw "Windows was installed here $days days ago, so this is not a freshly reset PC. Stopped. Nothing was changed." }
 
@@ -213,7 +269,11 @@ if ($gpu -notmatch 'NVIDIA') { Write-Result 'CHECK' 'No Nvidia card seen by Wind
 
 # ---------------------------------------------------------------- programs (TPS first, in case it needs clicks)
 
-if (Test-Path -LiteralPath $TpsExe) { Write-Result 'SKIP' 'TPS is already installed' }
+$tpsApp = Get-InstalledApp '^TrackMan Performance Studio'
+if ($tpsApp -or (Test-Path -LiteralPath $TpsExe)) {
+    Write-Result 'SKIP' "TPS is already installed $($tpsApp.Version)"
+    if (-not (Test-Path -LiteralPath $TpsExe)) { Write-Result 'CHECK' 'Windows lists TPS as installed, but it is not in the usual folder.' }
+}
 else {
     $tps = Find-Installer 'trackman|\bTPS'
     if (-not $tps) { Write-Result 'CHECK' 'No TPS installer found in Downloads. Install TPS by hand, then run this again.' }
@@ -235,8 +295,12 @@ else {
     }
 }
 
-$nv = Find-Installer '^\d{3}\.\d{2}.*(desktop|notebook).*\.exe$'
-if (-not $nv) { Write-Result 'CHECK' 'No Nvidia driver found in Downloads. Install the Studio driver by hand.' }
+$nvApp = Get-InstalledApp '^NVIDIA Graphics Driver'
+$nv = Find-Installer '^\d{3}\.\d{2}-.*(desktop|notebook).*\.exe$'
+if ($nvApp -and (-not $nv -or [version]$nvApp.Version -ge [version]($nv.Name -replace '^(\d+\.\d+).*$', '$1'))) {
+    Write-Result 'SKIP' "Nvidia driver $($nvApp.Version) is already installed"
+}
+elseif (-not $nv) { Write-Result 'CHECK' 'No Nvidia driver found in Downloads. Install the Studio driver by hand.' }
 elseif (-not (Test-Signer $nv.FullName 'nvidia')) { Write-Result 'CHECK' "Not running $($nv.Name): it is not validly signed by Nvidia." }
 else {
     if ($nv.Name -notmatch 'nsd') { Write-Result 'CHECK' "$($nv.Name) looks like the Game Ready driver. TrackMan recommends Studio." }
@@ -248,9 +312,7 @@ else {
     }
 }
 
-if ((Test-Path "$env:ProgramFiles\TeamViewer\TeamViewer.exe") -or (Test-Path "${env:ProgramFiles(x86)}\TeamViewer\TeamViewer.exe")) {
-    Write-Result 'SKIP' 'TeamViewer is already installed'
-}
+if (Get-InstalledApp '^TeamViewer') { Write-Result 'SKIP' 'TeamViewer is already installed' }
 elseif (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
     Write-Result 'CHECK' 'Windows installer tool (winget) is not ready. Install TeamViewer by hand.'
 }
@@ -266,17 +328,29 @@ else {
 Invoke-Step 'PC never sleeps or hibernates while plugged in' {
     Invoke-Native 'powercfg.exe' @('/change', 'standby-timeout-ac', '0')
     Invoke-Native 'powercfg.exe' @('/change', 'hibernate-timeout-ac', '0')
+} {
+    $sleep = '238c9fa8-0aad-41ed-83f4-97be242c8f20'
+    # Hibernate reads as empty when hibernation is switched off entirely.
+    (Get-PowerValue $sleep '29f6c1db-86da-48c5-9fdb-f2b67b1f44da') -eq 0 -and -not (Get-PowerValue $sleep '9d7815a6-7ee4-497e-8888-515a05f02364')
 }
-Invoke-Step "Screen turns off after $ScreenOffMinutes minutes" { Invoke-Native 'powercfg.exe' @('/change', 'monitor-timeout-ac', "$ScreenOffMinutes") }
+Invoke-Step "Screen turns off after $ScreenOffMinutes minutes" { Invoke-Native 'powercfg.exe' @('/change', 'monitor-timeout-ac', "$ScreenOffMinutes") } {
+    (Get-PowerValue '7516b95f-f776-4464-8c53-06167f40cc99' '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e') -eq ($ScreenOffMinutes * 60)
+}
 Invoke-Step 'USB power saving off' {
     Invoke-Native 'powercfg.exe' @('/setacvalueindex', 'SCHEME_CURRENT', '2a737441-1930-4402-8d77-b2bebba308a3', '48e6b7a6-50f5-4782-a5d4-53bb8f07e226', '0')
     Invoke-Native 'powercfg.exe' @('/setactive', 'SCHEME_CURRENT')
+} {
+    (Get-PowerValue '2a737441-1930-4402-8d77-b2bebba308a3' '48e6b7a6-50f5-4782-a5d4-53bb8f07e226') -eq 0
 }
 Invoke-Step 'PCI Express power saving off' {
     Invoke-Native 'powercfg.exe' @('/setacvalueindex', 'SCHEME_CURRENT', '501a4d13-42af-4429-9fd1-a8218c268e20', 'ee12f906-d277-404b-b6da-e5fa1a576df5', '0')
     Invoke-Native 'powercfg.exe' @('/setactive', 'SCHEME_CURRENT')
+} {
+    (Get-PowerValue '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5') -eq 0
 }
-Invoke-Step 'Windows power mode: Best Performance' { Invoke-Native 'powercfg.exe' @('/overlaysetactive', 'ded574b5-45a0-4f42-8737-46345c09c238') }
+Invoke-Step 'Windows power mode: Best Performance' { Invoke-Native 'powercfg.exe' @('/overlaysetactive', 'ded574b5-45a0-4f42-8737-46345c09c238') } {
+    (Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' 'ActiveOverlayAcPowerScheme') -eq 'ded574b5-45a0-4f42-8737-46345c09c238'
+}
 
 # ---------------------------------------------------------------- network ports: power saving only, applied at the restart
 
@@ -304,14 +378,20 @@ Invoke-Step 'Clock sets itself automatically' {
     Set-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' 'Type' 'NTP' 'String'
     Set-Service -Name W32Time -StartupType Automatic
     Restart-Service -Name W32Time
+} {
+    $svc = Get-Service W32Time
+    $svc.StartType -eq 'Automatic' -and $svc.Status -eq 'Running' -and
+    (Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' 'Type') -eq 'NTP'
 }
 Write-Result 'INFO' "Time zone is $((Get-TimeZone).DisplayName). Change it in Settings if that is wrong."
 
+$ux = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
 Invoke-Step "Windows will not restart for updates between ${OpenHour}:00 and ${CloseHour}:00" {
-    $ux = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
     Set-RegValue $ux 'SmartActiveHoursState' 0 'DWord'
     Set-RegValue $ux 'ActiveHoursStart' $OpenHour 'DWord'
     Set-RegValue $ux 'ActiveHoursEnd' $CloseHour 'DWord'
+} {
+    (Get-RegValue $ux 'SmartActiveHoursState') -eq 0 -and (Get-RegValue $ux 'ActiveHoursStart') -eq $OpenHour -and (Get-RegValue $ux 'ActiveHoursEnd') -eq $CloseHour
 }
 
 if ($env:COMPUTERNAME -eq $BayName) { Write-Result 'SKIP' "PC is already named $BayName" }
@@ -324,13 +404,16 @@ if ((Test-Path -LiteralPath $TpsExe) -or -not $Apply) {
         foreach ($exe in @($TpsExe, $TpsShellExe) | Where-Object { Test-Path -LiteralPath $_ }) {
             Set-RegValue 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $exe 'GpuPreference=2;' 'String'
         }
+    } {
+        $exes = @($TpsExe, $TpsShellExe) | Where-Object { Test-Path -LiteralPath $_ }
+        $exes -and -not ($exes | Where-Object { (Get-RegValue 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $_) -notmatch 'GpuPreference=2;' })
     }
     Invoke-Step 'TPS opens when this account signs in' {
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'TrackMan Performance Studio.lnk'))
         $link.TargetPath = $TpsExe
         $link.WorkingDirectory = $TpsDir
         $link.Save()
-    }
+    } { Test-TpsAutoStart }
 }
 else { Write-Result 'CHECK' 'TPS is not installed, so its auto-start and graphics settings were skipped. Install it and run this again.' }
 
@@ -349,7 +432,7 @@ foreach ($s in $sources) {
     if (-not $key) { continue }
     foreach ($name in $key.GetValueNames()) {
         if (-not $name -or "$name $($key.GetValue($name))" -match $keep) { continue }
-        Invoke-Step "Startup app off: $name" { Set-RegValue $s.Ok $name $offValue 'Binary' }
+        Invoke-Step "Startup app off: $name" { Set-RegValue $s.Ok $name $offValue 'Binary' } { (Get-RegValue $s.Ok $name)[0] -band 1 }
     }
 }
 $folders = @(
@@ -358,7 +441,7 @@ $folders = @(
 )
 foreach ($f in $folders) {
     foreach ($item in @(Get-ChildItem -LiteralPath $f.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' -and $_.Name -notmatch $keep })) {
-        Invoke-Step "Startup app off: $($item.Name)" { Set-RegValue $f.Ok $item.Name $offValue 'Binary' }
+        Invoke-Step "Startup app off: $($item.Name)" { Set-RegValue $f.Ok $item.Name $offValue 'Binary' } { (Get-RegValue $f.Ok $item.Name)[0] -band 1 }
     }
 }
 
@@ -381,6 +464,9 @@ Invoke-Step 'Taskbar hides itself, desktop icons large' {
     Set-ItemProperty -LiteralPath $path -Name Settings -Value $bytes
     # Force-stopped so it cannot save the old values over these. Windows starts it again.
     Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+} {
+    (Get-RegValue 'HKCU:\Software\Microsoft\Windows\Shell\Bags\1\Desktop' 'IconSize') -eq 96 -and
+    ((Get-RegValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3' 'Settings')[8] -band 1)
 }
 
 # ---------------------------------------------------------------- hand over to the update phase

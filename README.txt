@@ -20,4 +20,7 @@ Never run the real setup on your own computer or on a bay that is in use.
 5. The PC restarts by itself, up to 5 times. It is finished when the desktop
    note says FINISHED. That note lists the results and what is left to do.
 
+Safe to run again: it skips programs already installed and settings already
+correct. It does not update a TPS that is already installed.
+
 Results are also saved in C:\Program Files\Bay-PC-Setup\report.txt
